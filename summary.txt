@@ -1,0 +1,37 @@
+# 拼接算法开发进度
+
+## 已完成
+
+### Bug: 重复加载轨迹
+- `stitch_db_app.py:151`: `"chains" not in state` → `"result" not in state`
+
+### Bug: "已拼接轨迹"指标始终 100%
+- `stitch_db_app.py:166`: 用 `result.get("chains")` 替代 `rebuild_chains(mapping)`
+
+### 死代码清理
+- 移除 `stitch_db_pipeline.py` 中未使用的 `used: set[str]` 变量
+
+### 性能优化: DB 加载加速 10.2s → 4.9s
+- 添加 PRAGMA: WAL, cache_size=200MB, temp_store=MEMORY
+- 移除分布式 `row_factory`（用全局 `row_factory` 替代）
+
+### 时间重叠过滤: filter_overlapping_chains
+- 新增函数，基于碎片实际时间范围过滤重叠链
+- 默认阈值 10%（新默认值 0.10）
+- 前端加滑块控制
+
+### 合并时间序 Bug
+- `collapse_to_owner_chains` 合并可能导致时间倒序
+- 修复: 按各轨迹最早时间排序后再合并
+
+### 逐对连续性指标
+- 后端: 每条链每对相邻轨迹计算 7 个指标
+  - time_gap_s, mileage_gap_m, implied_speed_kmh
+  - kinematics, behavior, style, lane
+- 前端: 雷达图 + 展开表格（结果标签 + 编辑标签）
+
+## Issue 记录
+
+1. **DT= -20s, DM=6764m, speed=487008km/h**: 链路通过了 ML edge score（0.86）但时空完全不连续。ML 模型泛化过强（随机配对也能获得 0.3-0.7 分）。
+2. **重叠碎片双标**: DAG 连接某个碎片链的最后一对碎片，其完整轨迹可能覆盖重叠时间区间。降低 max_overlap_ratio 只能缓解。
+3. **速度过滤**: max_gap_speed_kmh 默认已从 999 降至 200 km/h。但指标表中的 DM 使用全轨迹 mileage 而非碎片级距离，导致 speed 仍可能虚高。

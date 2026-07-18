@@ -1,0 +1,23 @@
+seed: 42
+data_path: fiber_subset_5trajectories.json
+window_size: 64
+stride: 16
+latent_dim: 32
+hidden_size: 64
+num_layers: 2
+batch_size: 64
+epochs: 30
+lr: 0.001
+early_stop_patience: 5
+supervised: false
+labels_path: null
+artifacts_dir: artifacts
+feature_names:
+  - speed
+  - d_speed
+  - dt
+  - wayno
+  - direct
+  - scope_center
+  - scope_width
+  - d_tpoint
