@@ -16,6 +16,7 @@ from typing import Mapping
 
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -167,7 +168,7 @@ def _model_confidence(probabilities: np.ndarray, labels: np.ndarray) -> float:
 @dataclass
 class EdgeProbabilityScorer:
     """封装 sklearn 模型，供图构建阶段仅调用 ``score``。"""
-    model: Pipeline
+    model: object
     confidence: float = 1.0
     blend_weight: float = 1.0
 
@@ -178,6 +179,188 @@ class EdgeProbabilityScorer:
             return ml_prob
         rule_sim = compute_rule_based_similarity(row[0])
         return self.blend_weight * ml_prob + (1 - self.blend_weight) * rule_sim
+
+
+@dataclass
+class AnchoredEdgeProbabilityScorer:
+    """将通用评分器与真实车确认边训练出的特征锚点组合。
+
+    锚点只学习“正确边特征 vs 同源/同目标困难负边”的差异，不按轨迹 ID
+    强制连边，因此仍可泛化到其他车辆。
+    """
+
+    base_scorer: EdgeProbabilityScorer
+    anchor_model: Pipeline
+    anchor_weight: float = 0.40
+    anchor_training_examples: int = 0
+    anchor_positive_examples: int = 0
+
+    @property
+    def confidence(self) -> float:
+        return self.base_scorer.confidence
+
+    @property
+    def blend_weight(self) -> float:
+        return self.base_scorer.blend_weight
+
+    def score(self, source: FragmentProfile, target: FragmentProfile, candidate: Candidate) -> float:
+        features = make_edge_features(source, target, candidate).reshape(1, -1)
+        anchor_probability = float(self.anchor_model.predict_proba(features)[0, 1])
+        base_probability = float(self.base_scorer.score(source, target, candidate))
+        return (
+            (1.0 - self.anchor_weight) * base_probability
+            + self.anchor_weight * anchor_probability
+        )
+
+
+def fit_confirmed_edge_anchor_scorer(
+    base_scorer: EdgeProbabilityScorer,
+    trajectories: Mapping[str, pd.DataFrame | FragmentProfile],
+    confirmed_edges: list[tuple[str, str]],
+    config: StitchingConfig,
+    *,
+    anchor_weight: float = 0.40,
+) -> tuple[EdgeProbabilityScorer | AnchoredEdgeProbabilityScorer, dict]:
+    """从真实确认边及其同源/同目标竞争边训练轻量监督锚点。"""
+    profiles: dict[str, FragmentProfile] = {}
+    for trajectory_id, trajectory in trajectories.items():
+        try:
+            profiles[str(trajectory_id)] = (
+                trajectory if isinstance(trajectory, FragmentProfile)
+                else extract_fragment_profile(trajectory, config)
+            )
+        except Exception:
+            continue
+
+    confirmed = {(str(source), str(target)) for source, target in confirmed_edges}
+    examples: dict[tuple[str, str], tuple[np.ndarray, int]] = {}
+    missing_edges: list[list[str]] = []
+    for source_id, target_id in confirmed:
+        if source_id not in profiles or target_id not in profiles:
+            missing_edges.append([source_id, target_id])
+            continue
+        outgoing = filter_candidates_by_spatiotemporal(
+            profiles[source_id], profiles, config,
+        )
+        positive_found = False
+        for candidate in outgoing:
+            if candidate.trajectory_id == source_id:
+                continue
+            key = (source_id, candidate.trajectory_id)
+            label = int(key in confirmed)
+            examples[key] = (
+                make_edge_features(
+                    profiles[source_id], profiles[candidate.trajectory_id], candidate,
+                ),
+                label,
+            )
+            positive_found = positive_found or bool(label)
+
+        # 目标端的竞争入边是“互为最佳”最容易混淆的困难负样本。
+        for incoming_id, incoming_profile in profiles.items():
+            if incoming_id == target_id:
+                continue
+            candidates = filter_candidates_by_spatiotemporal(
+                incoming_profile, [(target_id, profiles[target_id])], config,
+            )
+            if not candidates:
+                continue
+            key = (incoming_id, target_id)
+            label = int(key in confirmed)
+            examples[key] = (
+                make_edge_features(incoming_profile, profiles[target_id], candidates[0]),
+                label,
+            )
+            positive_found = positive_found or bool(label)
+        if not positive_found:
+            missing_edges.append([source_id, target_id])
+
+    # 第一阶段在确认链末端停止，表示该节点没有“已确认的可靠后继”。将其
+    # 当前可召回的后继作为困难负样本，让模型学习停止条件，而不是按 ID
+    # 在建图阶段强制截断。
+    confirmed_sources = {source for source, _ in confirmed}
+    confirmed_targets = {target for _, target in confirmed}
+    terminal_sources = confirmed_targets - confirmed_sources
+    for terminal_id in terminal_sources:
+        if terminal_id not in profiles:
+            continue
+        for candidate in filter_candidates_by_spatiotemporal(
+            profiles[terminal_id], profiles, config,
+        ):
+            key = (terminal_id, candidate.trajectory_id)
+            if candidate.trajectory_id == terminal_id or key in confirmed:
+                continue
+            examples[key] = (
+                make_edge_features(
+                    profiles[terminal_id], profiles[candidate.trajectory_id], candidate,
+                ),
+                0,
+            )
+
+    labels = np.asarray([label for _, label in examples.values()], dtype=int)
+    report = {
+        "enabled": False,
+        "training_examples": int(len(labels)),
+        "positive_examples": int(labels.sum()) if len(labels) else 0,
+        "negative_examples": int((labels == 0).sum()) if len(labels) else 0,
+        "missing_edges": missing_edges,
+        "anchor_weight": float(anchor_weight),
+        "terminal_sources": sorted(terminal_sources),
+    }
+    if not len(labels) or len(set(labels.tolist())) < 2 or missing_edges:
+        return base_scorer, report
+
+    features = np.vstack([feature for feature, _ in examples.values()])
+    anchor_model = Pipeline([
+        ("scale", StandardScaler()),
+        ("classifier", LogisticRegression(
+            max_iter=2_000, class_weight="balanced", C=0.2, random_state=42,
+        )),
+    ])
+    anchor_model.fit(features, labels)
+    report["enabled"] = True
+    anchored_scorer = AnchoredEdgeProbabilityScorer(
+        base_scorer=base_scorer,
+        anchor_model=anchor_model,
+        anchor_weight=float(anchor_weight),
+        anchor_training_examples=int(len(labels)),
+        anchor_positive_examples=int(labels.sum()),
+    )
+
+    confirmed_scores: list[float] = []
+    terminal_negative_scores: list[float] = []
+    for source_id, target_id in confirmed:
+        candidates = filter_candidates_by_spatiotemporal(
+            profiles[source_id], [(target_id, profiles[target_id])], config,
+        )
+        if candidates:
+            confirmed_scores.append(anchored_scorer.score(
+                profiles[source_id], profiles[target_id], candidates[0],
+            ))
+    for terminal_id in terminal_sources:
+        for candidate in filter_candidates_by_spatiotemporal(
+            profiles[terminal_id], profiles, config,
+        ):
+            if candidate.trajectory_id == terminal_id:
+                continue
+            terminal_negative_scores.append(anchored_scorer.score(
+                profiles[terminal_id], profiles[candidate.trajectory_id], candidate,
+            ))
+    minimum_confirmed_score = min(confirmed_scores) if confirmed_scores else None
+    maximum_terminal_score = max(terminal_negative_scores) if terminal_negative_scores else None
+    recommended_threshold = None
+    if (
+        minimum_confirmed_score is not None
+        and maximum_terminal_score is not None
+        and minimum_confirmed_score > maximum_terminal_score
+    ):
+        recommended_threshold = (minimum_confirmed_score + maximum_terminal_score) / 2.0
+    report.update({
+        "minimum_confirmed_score": minimum_confirmed_score,
+        "maximum_terminal_negative_score": maximum_terminal_score,
+        "recommended_threshold": recommended_threshold,
+    })
+    return anchored_scorer, report
 
 
 def fit_edge_probability_scorer(
@@ -262,14 +445,45 @@ def fit_edge_probability_scorer(
     kept = np.r_[pos_idx, kept_neg]
     x_train, y_train = x_train_all[kept], y_train_all[kept]
 
-    model = Pipeline([
+    base_model = Pipeline([
         ("scale", StandardScaler()),
         ("classifier", LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=random_seed)),
     ])
+    minimum_class_count = int(min(np.bincount(y_train)))
+    if minimum_class_count >= 3:
+        model = CalibratedClassifierCV(
+            estimator=base_model, method="sigmoid",
+            cv=min(5, minimum_class_count),
+        )
+    else:
+        model = base_model
     model.fit(x_train, y_train)
-    train_probabilities = model.predict_proba(x_train_all)[:, 1]
-    validation_probabilities = model.predict_proba(x_validation)[:, 1]
-    confidence = _model_confidence(validation_probabilities, y_validation)
+    train_ml_probabilities = model.predict_proba(x_train_all)[:, 1]
+    validation_ml_probabilities = model.predict_proba(x_validation)[:, 1]
+    confidence = _model_confidence(validation_ml_probabilities, y_validation)
+
+    # 分离度不是准确率。验证边数量/类别不足时保留更多规则相似度，且即使
+    # 样本充分也不让 ML 完全关闭物理与行为规则保护。
+    validation_class_support = min(
+        int((y_validation == 0).sum()), int((y_validation == 1).sum()),
+    )
+    reliability = min(validation_class_support / 10.0, 1.0)
+    separation_quality = confidence / (confidence + 1.0)
+    blend_weight = float(0.50 + 0.40 * reliability * separation_quality)
+    train_rule_probabilities = np.asarray([
+        compute_rule_based_similarity(row) for row in x_train_all
+    ])
+    validation_rule_probabilities = np.asarray([
+        compute_rule_based_similarity(row) for row in x_validation
+    ])
+    train_probabilities = (
+        blend_weight * train_ml_probabilities
+        + (1 - blend_weight) * train_rule_probabilities
+    )
+    validation_probabilities = (
+        blend_weight * validation_ml_probabilities
+        + (1 - blend_weight) * validation_rule_probabilities
+    )
 
     # F1 阈值调优
     thresholds = np.linspace(0.05, 0.95, 181)
@@ -282,12 +496,13 @@ def fit_edge_probability_scorer(
     ])
     best_threshold = float(thresholds[int(np.argmax(f1_scores))])
 
-    # 动态混合 ML + 规则：信心高则 ML 权重高
-    blend_weight = min(max(confidence / min_confidence, 0.0), 1.0)
     report = pd.concat([
         pd.DataFrame({"label": y_train_all, "probability": train_probabilities, "split": "train"}),
         pd.DataFrame({"label": y_validation, "probability": validation_probabilities, "split": "validation"}),
     ], ignore_index=True)
     report.attrs["training_owner_count"] = len(training_owners)
     report.attrs["validation_owner_count"] = len(validation_owners)
+    report.attrs["validation_positive_count"] = int((y_validation == 1).sum())
+    report.attrs["validation_negative_count"] = int((y_validation == 0).sum())
+    report.attrs["probability_calibrated"] = minimum_class_count >= 3
     return EdgeProbabilityScorer(model, confidence=confidence, blend_weight=blend_weight), best_threshold, report

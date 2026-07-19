@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,8 @@ from typing import Any
 import pandas as pd
 
 from src.edge_scorer import (
-    EdgeProbabilityScorer, fit_edge_probability_scorer,
+    EdgeProbabilityScorer, fit_confirmed_edge_anchor_scorer,
+    fit_edge_probability_scorer,
     make_edge_features, make_edge_similarity_details,
 )
 from src.trajectory_stitching import (
@@ -34,9 +36,10 @@ def load_trajectories_from_db(
     progress_callback=None,
 ) -> dict[str, pd.DataFrame]:
     db_path = Path(db_path)
-    con = sqlite3.connect(str(db_path))
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
+    resolved = db_path.resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"数据库不存在：{resolved}")
+    con = sqlite3.connect(f"file:{resolved.as_posix()}?mode=ro", uri=True)
     con.execute("PRAGMA temp_store=MEMORY")
     con.execute("PRAGMA cache_size=-200000")  # 200MB
     track_ids = [str(r[0]) for r in con.execute(
@@ -47,11 +50,17 @@ def load_trajectories_from_db(
         track_ids = track_ids[:max_tracks]
 
     trajectories: dict[str, pd.DataFrame] = {}
-    # 避免每条轨迹一次 SQL 的 N+1 查询。分批 IN 查询通常只需 1~5 次数据库往返。
-    batch_size = 500
+    # 一次 IN 查询读取全部目标轨迹。旧实现每500条分批；当 fiber_points 缺少
+    # (direction, track_id) 索引时，每批都会重新全表扫描，1286条轨迹即扫描3遍。
+    # 当前 SQLite 的变量上限足以容纳本库轨迹数，单次扫描明显更稳定。
+    batch_size = max(len(track_ids), 1)
     total_batches = max((len(track_ids) + batch_size - 1) // batch_size, 1)
     for batch_index, offset in enumerate(range(0, len(track_ids), batch_size), start=1):
         batch = track_ids[offset:offset + batch_size]
+        if progress_callback:
+            progress_callback(
+                f"单次扫描 fiber_points 读取 {len(batch)} 条目标轨迹（大库此步可能需要几十秒）"
+            )
         placeholders = ",".join("?" for _ in batch)
         sql = (
             "SELECT track_id, time_ms, mileage, speed, lane, direction "
@@ -80,16 +89,21 @@ def load_trajectories_from_db(
     try:
         label_rows = con.execute(
             "SELECT l.track_id, g.gantry_key, g.upload_time_ms, g.gantry_mileage, "
-            "g.plate_number, 'confirmed' AS source "
+            "g.plate_number, l.note "
             "FROM labels l JOIN gantry_events g ON g.gantry_uid=l.gantry_uid "
             "WHERE l.direction=? AND l.status='confirmed' ORDER BY g.upload_time_ms",
             (direction,),
         ).fetchall()
         labels_by_track: dict[str, list[dict]] = defaultdict(list)
-        for tid, key, time_ms, mileage, plate, source in label_rows:
+        for tid, key, time_ms, mileage, plate, note in label_rows:
+            note_text = str(note or "")
+            is_automatic = "auto" in note_text.lower() or "intersection" in note_text.lower()
             labels_by_track[str(tid)].append({
                 "label": str(key), "time_ms": int(time_ms), "mileage": float(mileage),
-                "plate": str(plate), "source": source,
+                "plate": str(plate),
+                "source": "automatic_label" if is_automatic else "confirmed",
+                "validation_level": "automatic" if is_automatic else "human_confirmed",
+                "note": note_text,
             })
         for tid, frame in trajectories.items():
             frame.attrs["checkpoint_events"] = labels_by_track.get(tid, [])
@@ -221,6 +235,9 @@ def run_stitching(
     random_seed: int = 42,
     progress_callback=None,
     calibration: dict[str, Any] | None = None,
+    confirmed_edges: list[tuple[str, str]] | None = None,
+    anchor_weight: float = 0.40,
+    apply_confirmed_anchor: bool = True,
 ) -> dict[str, Any]:
     """真实轨迹切割训练 → 对数据库原始轨迹做全局拼接。
 
@@ -230,8 +247,13 @@ def run_stitching(
       3. 未发生断裂的轨迹以单条链保留
     """
     if config is None:
-        config = StitchingConfig(max_gap_seconds=120.0, max_gap_distance_m=5000.0,
-                                 allowed_lane_delta=2)
+        config = StitchingConfig(
+            max_gap_seconds=600.0, max_gap_distance_m=5000.0,
+            allowed_lane_delta=2, candidate_policy="relaxed",
+            max_time_overlap_seconds=0.5,
+            min_similarity_margin=0.02, require_mutual_best=True,
+            max_successors_per_node=1,
+        )
 
     if calibration is not None:
         scorer = calibration["scorer"]
@@ -256,6 +278,20 @@ def run_stitching(
         scorer, threshold, report = fit_edge_probability_scorer(
             train_frags, train_owner, config=config, random_seed=random_seed,
         )
+    base_threshold = float(threshold)
+    anchor_report = {"enabled": False, "missing_edges": []}
+    if confirmed_edges and apply_confirmed_anchor:
+        if progress_callback:
+            progress_callback("使用真实跑车确认边训练特征锚点（不按ID强制连边）...")
+        scorer, anchor_report = fit_confirmed_edge_anchor_scorer(
+            scorer, trajectories, confirmed_edges, config,
+            anchor_weight=anchor_weight,
+        )
+        anchored_threshold = anchor_report.get("recommended_threshold")
+        if anchored_threshold is not None:
+            # 用真实车“确认边—确认链末端负边”的可分区间校准统一工作阈值；
+            # 该阈值应用于全库，不对任何轨迹 ID 单独放行或禁行。
+            threshold = max(float(threshold), float(anchored_threshold))
     if progress_callback:
         train_owner_count = report.attrs.get("training_owner_count", 0)
         validation_owner_count = report.attrs.get("validation_owner_count", 0)
@@ -266,22 +302,81 @@ def run_stitching(
         )
 
     if progress_callback:
-        progress_callback("对数据库原始轨迹执行多约束全局拼接...")
+        progress_callback("对数据库原始轨迹执行多约束全局拼接（候选边将批量评分）...")
+    global_stitch_started = time.perf_counter()
     infer_config = config
     if scorer.blend_weight > 0:
-        paths = find_global_stitch_paths(
+        paths, diagnostics = find_global_stitch_paths(
             trajectories, threshold, infer_config,
-            edge_score=scorer.score, include_singletons=True,
+            edge_score=scorer.score,
+            edge_score_batch=getattr(scorer, "score_batch", None),
+            include_singletons=True, return_diagnostics=True,
         )
     else:
         from src.trajectory_stitching import compute_edge_score
-        paths = find_global_stitch_paths(
+        paths, diagnostics = find_global_stitch_paths(
             trajectories, threshold, infer_config,
             edge_score=lambda s, t, c: compute_edge_score(s, t, c),
-            include_singletons=True,
+            include_singletons=True, return_diagnostics=True,
+        )
+    if progress_callback:
+        elapsed = time.perf_counter() - global_stitch_started
+        summary = diagnostics.get("summary", {})
+        progress_callback(
+            "全局拼接完成："
+            f"{summary.get('valid_trajectories', 0)}条轨迹，"
+            f"{summary.get('similarity_scored', 0)}条候选边完成评分，"
+            f"耗时{elapsed:.1f}s"
         )
 
     owner_chains = sorted(paths, key=lambda chain: (-len(chain), chain[0]))
+    selected_edge_to_chain = {
+        (str(chain[index]), str(chain[index + 1])): [str(node) for node in chain]
+        for chain in owner_chains
+        for index in range(len(chain) - 1)
+    }
+    confirmed_pairs = [
+        (str(source), str(target)) for source, target in confirmed_edges or []
+    ]
+    confirmed_successor = {source: target for source, target in confirmed_pairs}
+    confirmed_targets = {target for _, target in confirmed_pairs}
+    confirmed_starts = [
+        source for source, _ in confirmed_pairs if source not in confirmed_targets
+    ]
+    expected_chain_by_edge: dict[tuple[str, str], list[str]] = {}
+    for start in confirmed_starts:
+        expected_chain = [start]
+        while expected_chain[-1] in confirmed_successor:
+            expected_chain.append(confirmed_successor[expected_chain[-1]])
+        for index in range(len(expected_chain) - 1):
+            expected_chain_by_edge[
+                (expected_chain[index], expected_chain[index + 1])
+            ] = expected_chain
+    edge_lookup = {
+        (str(row["source"]), str(row["target"])): row
+        for row in diagnostics.get("edge_rows", [])
+    }
+    regression_checks = []
+    for source_id, target_id in confirmed_edges or []:
+        row = edge_lookup.get((str(source_id), str(target_id)))
+        selected_chain = selected_edge_to_chain.get((str(source_id), str(target_id)))
+        expected_chain = expected_chain_by_edge.get(
+            (str(source_id), str(target_id)), [str(source_id), str(target_id)],
+        )
+        regression_checks.append({
+            "source": str(source_id), "target": str(target_id),
+            "candidate_recalled": row is not None,
+            "accepted": bool(row and row.get("accepted")),
+            # accepted 表示边进入候选图；selected 才表示它最终进入互不重叠的输出链。
+            "selected": selected_chain is not None,
+            "selected_chain": selected_chain,
+            "expected_chain": expected_chain,
+            "exact_chain_match": selected_chain == expected_chain,
+            "similarity": float(row["similarity"]) if row else None,
+            "source_rank": int(row["source_rank"]) if row and row.get("source_rank") is not None else None,
+            "top_margin": float(row["top_margin"]) if row and row.get("top_margin") is not None else None,
+            "reject_reason": str(row.get("reject_reason")) if row else "not_recalled",
+        })
 
     # 计算每条链的逐对连续性指标
     chain_metrics: list[list[dict[str, Any]]] = []
@@ -324,6 +419,10 @@ def run_stitching(
         progress_callback(f"完成: {len(owner_chains)} 链, {len(matched_tracks)}/{len(trajectories)} 轨迹已拼接, "
                           f"最长 {len(longest)} 段")
 
+    rf_edge_audit = (
+        scorer.audit_frame() if hasattr(scorer, "audit_frame") else pd.DataFrame()
+    )
+
     return {
         "fragment_chains": [],
         "chains": owner_chains,
@@ -332,11 +431,21 @@ def run_stitching(
         "owner": {tid: tid for tid in trajectories},
         "trajectories": trajectories,       # 原始完整轨迹（用于显示原始 track_id）
         "chain_metrics": chain_metrics,     # 逐对连续性指标
+        "diagnostics": diagnostics,
         "scorer": scorer,
         "threshold": threshold,
+        "base_calibration_threshold": base_threshold,
         "all_scores": report,
         "config": config,
         "calibration_metrics": calibration.get("metrics") if calibration else None,
         "calibration_settings": calibration.get("settings") if calibration else None,
+        "anchor_report": anchor_report,
+        "model_name": getattr(scorer, "model_name", type(scorer).__name__),
+        "rf_edge_audit": rf_edge_audit,
+        "regression_checks": regression_checks,
+        "real_vehicle_regression_passed": bool(
+            regression_checks
+            and all(item["selected"] and item["exact_chain_match"] for item in regression_checks)
+        ),
         "error": None,
     }

@@ -1,0 +1,9 @@
+{
+  "plate_number": "请替换为真实跑车车牌",
+  "direction": 2,
+  "source": "human_visual",
+  "ordered_track_ids": [
+    "请按真实行驶顺序填写第1段光栅ID",
+    "请按真实行驶顺序填写第2段光栅ID"
+  ]
+}

@@ -18,9 +18,13 @@ class SharedCalibrationConfig:
     random_seed: int = 42
     gap_min_seconds: float = 5.0
     gap_max_seconds: float = 15.0
-    max_gap_seconds: float = 30.0
+    # 与数据库推理保持同一候选分布，避免只见过5-30秒却外推到600秒。
+    max_gap_seconds: float = 600.0
     max_gap_distance_m: float = 5_000.0
     allowed_lane_delta: int = 2
+    candidate_policy: str = "relaxed"
+    max_time_overlap_seconds: float = 0.5
+    relaxed_hard_min_speed_kmh: float = 0.0
 
 
 DEFAULT_SHARED_CALIBRATION = SharedCalibrationConfig()
@@ -42,6 +46,9 @@ def run_shared_calibration(
         max_gap_seconds=settings.max_gap_seconds,
         max_gap_distance_m=settings.max_gap_distance_m,
         allowed_lane_delta=settings.allowed_lane_delta,
+        candidate_policy=settings.candidate_policy,
+        max_time_overlap_seconds=settings.max_time_overlap_seconds,
+        relaxed_hard_min_speed_kmh=settings.relaxed_hard_min_speed_kmh,
     )
     scorer, threshold, report = fit_edge_probability_scorer(
         dataset["fragments"], dataset["owner_by_fragment"],
