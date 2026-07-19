@@ -51,6 +51,34 @@ python -m pytest -q
 python -m compileall -q .
 ```
 
+## 真实车辆、GPS与卡口闭环验证
+
+先复制 `real_vehicle_truth.example.json`，按人工目视结果填写真实车牌、方向和有序光栅 ID，然后运行：
+
+```powershell
+python validate_real_vehicle.py `
+  --db "I:\匹配真值0711\20260710_125600_540s-北京向\20260710_125600_540s-北京向.db" `
+  --truth "真实跑车真值.json" `
+  --gps "I:\匹配真值0711\20260710_125600_540s-北京向\Tr_e1_XG01.jsonl"
+```
+
+验证结果默认写入 `artifacts/real_vehicle_validation/`。候选漏斗、拒绝原因与消融设计见 `docs/trajectory-stitching-audit.md`。
+
+已知车牌和单车 GPS 时，可先自主召回光栅 ID，再对后继轨迹排序：
+
+```powershell
+python match_gps_to_raster.py `
+  --db "路径\北京向.db" `
+  --gps "20260710_gpx_5Hz.csv" `
+  --plate "鄂AFQ6518" `
+  --source-track "初始召回排名第一的光栅ID" `
+  --direction 2
+```
+
+鄂AFQ6518 的本次验证说明见 `docs/real-vehicle-gps-validation-e-afq6518.md`。
+
+数据库拼接前端现在采用两阶段门禁：首次打开只展示鄂AFQ6518 的 GPS、两段光栅轨迹、卡口抓拍与时间差；人工勾选并确认验证通过后，才启用“加载并拼接其他轨迹”。前端不再在首次打开时自动执行全库拼接。
+
 ## 核心代码
 
 - `src/trajectory_stitching.py`：三层 profile、物理漏斗和 DAG 全局优化。

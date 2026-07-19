@@ -1,0 +1,10 @@
+{
+  "plate_number": "鄂AFQ6518",
+  "direction": 2,
+  "source": "gps_and_gantry_inferred_not_human_truth",
+  "ordered_track_ids": [
+    "730648177826402304",
+    "730649656742051840"
+  ],
+  "evidence_note": "由全天单车 GPS 轨迹与四次卡口抓拍联合推断；第一段对应前两个卡口，第二段对应后两个卡口。该文件不是人工目视真值。"
+}

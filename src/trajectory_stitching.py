@@ -40,6 +40,22 @@ class StitchingConfig:
     style_weight: float = 0.45
     endpoint_weight: float = 0.45
     lane_weight: float = 0.10
+    # 候选生成策略：strict 保留历史行为；relaxed 仅把明显不可能的连接硬排除。
+    candidate_policy: str = "strict"
+    max_time_overlap_seconds: float = 0.0
+    short_gap_uncertainty_seconds: float = 1.0
+    require_direction_match: bool = True
+    # relaxed 模式不以车道差和最小空间间隔作硬门槛，但仍保留物理速度上限。
+    # 默认关闭低速硬否决：拥堵或漏检可能产生很低的缺口平均速度，应交给
+    # 相似度和歧义拒绝处理。仅在明确需要时才配置大于 0 的物理下限。
+    relaxed_hard_min_speed_kmh: float = 0.0
+    relaxed_hard_max_speed_kmh: float = 240.0
+    # 拒绝拼接：最高分不够突出时保留单轨迹，避免为了形成长链而强拼。
+    min_similarity_margin: float = 0.0
+    require_mutual_best: bool = False
+    max_successors_per_node: int = 0
+    # 只有明确人工确认的车牌冲突才硬否决；自动推断标注只用于诊断。
+    reject_confirmed_plate_conflicts: bool = True
 
 
 @dataclass(frozen=True)
@@ -634,27 +650,82 @@ def filter_candidates_by_spatiotemporal(
     base_traj: pd.DataFrame | FragmentProfile,
     candidate_pool: Mapping[str, pd.DataFrame | FragmentProfile] | Iterable[tuple[str, pd.DataFrame | FragmentProfile]],
     config: StitchingConfig = StitchingConfig(),
+    *,
+    audit_rows: list[dict] | None = None,
+    source_id: str | None = None,
 ) -> list[Candidate]:
-    """漏斗第一层：严格过滤时间、距离、车道和盲区平均速度违反物理规律的候选。"""
+    """生成物理可行候选，并可记录每项硬规则的漏斗结果。
+
+    ``strict`` 完全保留历史硬筛选。``relaxed`` 只硬排除时间逆序/重叠、
+    方向冲突和超物理极限速度；距离与车道信息留给相似度模型判断。
+    """
+    if config.candidate_policy not in {"strict", "relaxed"}:
+        raise ValueError("candidate_policy 必须是 'strict' 或 'relaxed'")
     base = base_traj if isinstance(base_traj, FragmentProfile) else extract_fragment_profile(base_traj, config)
     candidates = candidate_pool.items() if isinstance(candidate_pool, Mapping) else candidate_pool
     accepted: list[Candidate] = []
     for trajectory_id, candidate_traj in candidates:
+        row = {
+            "source": str(source_id or ""), "target": str(trajectory_id),
+            "policy": config.candidate_policy, "accepted": False, "reject_reason": "",
+        }
         try:
             candidate = candidate_traj if isinstance(candidate_traj, FragmentProfile) else extract_fragment_profile(candidate_traj, config)
         except TrajectorySchemaError:
+            row["reject_reason"] = "invalid_trajectory"
+            if audit_rows is not None:
+                audit_rows.append(row)
             continue
         gap_seconds = (candidate.head.start_time_ms - base.tail.end_time_ms) / 1000.0
-        if not config.min_gap_seconds <= gap_seconds <= config.max_gap_seconds:
-            continue
-        if abs(candidate.head.dominant_lane - base.tail.dominant_lane) > config.allowed_lane_delta:
-            continue
         gap_distance_m = abs(candidate.head.start_position_m - base.tail.end_position_m)
-        if not config.min_gap_distance_m <= gap_distance_m <= config.max_gap_distance_m:
+        raw_gap_speed_kmh = gap_distance_m / max(gap_seconds, 0.05) * 3.6
+        # 检测器切换边界可能有亚秒级重叠；此时“距离/极小时间”不是有效物理速度。
+        # relaxed 模式改用两端速度均值作为中性特征，仍把重叠量写入诊断。
+        if config.candidate_policy == "relaxed" and gap_seconds <= config.short_gap_uncertainty_seconds:
+            gap_speed_kmh = (
+                float(base.tail.speed_mean_kmh) + float(candidate.head.speed_mean_kmh)
+            ) / 2.0
+        else:
+            gap_speed_kmh = raw_gap_speed_kmh
+        row.update({
+            "gap_seconds": float(gap_seconds), "gap_distance_m": float(gap_distance_m),
+            "gap_speed_kmh": float(gap_speed_kmh),
+            "raw_implied_speed_kmh": float(raw_gap_speed_kmh),
+            "lane_delta": abs(candidate.head.dominant_lane - base.tail.dominant_lane),
+            "direction_match": bool(candidate.head.direction == base.tail.direction),
+        })
+        reason = ""
+        if config.candidate_policy == "strict":
+            if not config.min_gap_seconds <= gap_seconds <= config.max_gap_seconds:
+                reason = "time_window"
+            elif row["lane_delta"] > config.allowed_lane_delta:
+                reason = "lane_delta"
+            elif not config.min_gap_distance_m <= gap_distance_m <= config.max_gap_distance_m:
+                reason = "distance_window"
+            elif not config.min_gap_speed_kmh <= gap_speed_kmh <= config.max_gap_speed_kmh:
+                reason = "gap_speed"
+        else:
+            if gap_seconds < -config.max_time_overlap_seconds:
+                reason = "time_overlap_or_reverse"
+            elif gap_seconds > config.max_gap_seconds:
+                reason = "hard_max_time"
+            elif config.require_direction_match and not row["direction_match"]:
+                reason = "direction_conflict"
+            elif (gap_seconds > config.short_gap_uncertainty_seconds
+                  and gap_speed_kmh < config.relaxed_hard_min_speed_kmh):
+                reason = "physical_speed_floor"
+            elif (gap_seconds > config.short_gap_uncertainty_seconds
+                  and gap_speed_kmh > config.relaxed_hard_max_speed_kmh):
+                reason = "physical_speed_limit"
+        if reason:
+            row["reject_reason"] = reason
+            if audit_rows is not None:
+                audit_rows.append(row)
             continue
-        gap_speed_kmh = gap_distance_m / max(gap_seconds, 0.05) * 3.6
-        if not config.min_gap_speed_kmh <= gap_speed_kmh <= config.max_gap_speed_kmh:
-            continue
+        row["accepted"] = True
+        row["reject_reason"] = "accepted"
+        if audit_rows is not None:
+            audit_rows.append(row)
         accepted.append(Candidate(str(trajectory_id), gap_seconds, gap_distance_m, gap_speed_kmh))
     return accepted
 
@@ -719,14 +790,36 @@ def _default_edge_score(source: FragmentProfile, target: FragmentProfile, candid
     return compute_edge_score(source, target, candidate, config)
 
 
+def _hard_confirmed_plates(trajectory: pd.DataFrame | FragmentProfile) -> set[str]:
+    """仅返回可作为硬约束的人工确认车牌，自动/推断事件不参与否决。"""
+    if not isinstance(trajectory, pd.DataFrame):
+        return set()
+    plates: set[str] = set()
+    for event in trajectory.attrs.get("checkpoint_events", []):
+        level = str(event.get("validation_level", event.get("source", ""))).lower()
+        plate = str(event.get("plate", "")).strip()
+        if plate and level in {"manual", "human_confirmed", "confirmed"}:
+            plates.add(plate)
+    return plates
+
+
 def find_global_stitch_paths(
     fragments: Mapping[str, pd.DataFrame | FragmentProfile],
     similarity_threshold: float,
     config: StitchingConfig = StitchingConfig(),
     edge_score: Callable[[FragmentProfile, FragmentProfile, Candidate], float] | None = None,
+    edge_score_batch: Callable[
+        [list[tuple[FragmentProfile, FragmentProfile, Candidate]]], list[float]
+    ] | None = None,
     include_singletons: bool = False,
-) -> list[list[str]]:
-    """建立 DAG 并提取互不重叠的最优链；可保留未断裂的单条轨迹。"""
+    *,
+    return_diagnostics: bool = False,
+) -> list[list[str]] | tuple[list[list[str]], dict]:
+    """建立 DAG 并提取互不重叠的最优链。
+
+    可选诊断结果记录候选漏斗、相似度排名和拒绝原因，用于定量区分
+    “时空召回失败”和“相似度/全局选择失败”。
+    """
     if not 0.0 <= similarity_threshold <= 1.0:
         raise ValueError("similarity_threshold 必须在 [0, 1] 内")
     profiles: dict[str, FragmentProfile] = {}
@@ -745,6 +838,9 @@ def find_global_stitch_paths(
     graph = nx.DiGraph()
     graph.add_nodes_from(valid_keys)
     scorer = edge_score if edge_score else (lambda s, t, c: _default_edge_score(s, t, c, config))
+    candidate_audit: list[dict] = []
+    scored_edges: list[dict] = []
+    pending_edges: list[tuple[str, Candidate, bool]] = []
     # 按起始时间建立索引，避免每个节点扫描全部轨迹的 O(n²) 候选生成。
     ordered_starts = sorted(
         (profile.head.start_time_ms, tid) for tid, profile in profiles.items()
@@ -752,22 +848,96 @@ def find_global_stitch_paths(
     start_times = [item[0] for item in ordered_starts]
     for base_id in valid_keys:
         base_prof = profiles[base_id]
-        min_start = base_prof.tail.end_time_ms + config.min_gap_seconds * 1000.0
+        if config.candidate_policy == "relaxed":
+            min_start = base_prof.tail.end_time_ms - config.max_time_overlap_seconds * 1000.0
+        else:
+            min_start = base_prof.tail.end_time_ms + config.min_gap_seconds * 1000.0
         max_start = base_prof.tail.end_time_ms + config.max_gap_seconds * 1000.0
         left = bisect_left(start_times, min_start)
         right = bisect_right(start_times, max_start)
         time_window_pool = [
             (tid, profiles[tid]) for _, tid in ordered_starts[left:right]
         ]
-        for candidate in filter_candidates_by_spatiotemporal(base_prof, time_window_pool, config):
-            if candidate.trajectory_id == base_id:
-                continue
-            score = scorer(base_prof, profiles[candidate.trajectory_id], candidate)
-            if score < similarity_threshold:
-                continue
-            graph.add_edge(base_id, candidate.trajectory_id,
-                           weight=profiles[candidate.trajectory_id].length_m * score, similarity=score,
-                           gap_speed_kmh=candidate.gap_speed_kmh)
+        candidates = filter_candidates_by_spatiotemporal(
+            base_prof, time_window_pool, config,
+            audit_rows=candidate_audit, source_id=base_id,
+        )
+        candidates = [candidate for candidate in candidates if candidate.trajectory_id != base_id]
+        source_plates = _hard_confirmed_plates(valid_keys[base_id])
+        for candidate in candidates:
+            target_plates = _hard_confirmed_plates(valid_keys[candidate.trajectory_id])
+            plate_conflict = bool(source_plates and target_plates and source_plates.isdisjoint(target_plates))
+            pending_edges.append((base_id, candidate, plate_conflict))
+
+    scoring_items = [
+        (profiles[base_id], profiles[candidate.trajectory_id], candidate)
+        for base_id, candidate, _ in pending_edges
+    ]
+    if edge_score_batch is not None and scoring_items:
+        scores = edge_score_batch(scoring_items)
+        if len(scores) != len(scoring_items):
+            raise ValueError("edge_score_batch 返回数量与候选边数量不一致")
+    else:
+        scores = [scorer(source, target, candidate) for source, target, candidate in scoring_items]
+    for (base_id, candidate, plate_conflict), score in zip(pending_edges, scores):
+        scored_edges.append({
+            "source": base_id, "target": candidate.trajectory_id,
+            "similarity": float(score), "gap_seconds": float(candidate.gap_seconds),
+            "gap_distance_m": float(candidate.gap_distance_m),
+            "gap_speed_kmh": float(candidate.gap_speed_kmh),
+            "plate_conflict": plate_conflict, "accepted": False, "reject_reason": "",
+        })
+
+    # 相似度拒绝和歧义拒绝在全局图优化之前执行，确保“单独保留”是合法答案。
+    by_source: dict[str, list[dict]] = {}
+    for row in scored_edges:
+        by_source.setdefault(row["source"], []).append(row)
+    for rows in by_source.values():
+        rows.sort(key=lambda item: item["similarity"], reverse=True)
+        for rank, row in enumerate(rows, start=1):
+            row["source_rank"] = rank
+            row["top_margin"] = (
+                rows[0]["similarity"] - rows[1]["similarity"] if len(rows) > 1 else rows[0]["similarity"]
+            )
+
+    # 先完成源端资格审查，再在真正有资格进入图的边中计算目标端最佳入边。
+    # 旧实现会让一条稍后因非 Top-k/领先幅度不足而被拒绝的边，仍然否决
+    # 另一条合格边，导致全库互为最佳阶段被系统性清零。
+    source_qualified: list[dict] = []
+    selection_enabled = bool(
+        config.min_similarity_margin > 0 or config.require_mutual_best
+        or config.max_successors_per_node > 0
+    )
+    for row in scored_edges:
+        if config.reject_confirmed_plate_conflicts and row["plate_conflict"]:
+            row["reject_reason"] = "confirmed_plate_conflict"
+        elif row["similarity"] < similarity_threshold:
+            row["reject_reason"] = "below_similarity_threshold"
+        elif selection_enabled and row["source_rank"] > max(config.max_successors_per_node, 1):
+            row["reject_reason"] = "not_source_top_k"
+        elif row["source_rank"] == 1 and row["top_margin"] < config.min_similarity_margin:
+            row["reject_reason"] = "ambiguous_top_margin"
+        else:
+            source_qualified.append(row)
+
+    best_incoming: dict[str, dict] = {}
+    for row in source_qualified:
+        previous = best_incoming.get(row["target"])
+        if previous is None or row["similarity"] > previous["similarity"]:
+            best_incoming[row["target"]] = row
+
+    for row in source_qualified:
+        if config.require_mutual_best and best_incoming.get(row["target"]) is not row:
+            row["reject_reason"] = "not_mutual_best"
+        else:
+            row["accepted"] = True
+            row["reject_reason"] = "accepted"
+            # 边权只表达超过阈值的置信度，不再用目标轨迹长度放大弱连接。
+            graph.add_edge(
+                row["source"], row["target"],
+                weight=max(row["similarity"] - similarity_threshold, 1e-9),
+                similarity=row["similarity"], gap_speed_kmh=row["gap_speed_kmh"],
+            )
     if not nx.is_directed_acyclic_graph(graph):
         raise RuntimeError("候选图不是 DAG；请检查时间戳或最小时间间隔配置")
 
@@ -797,4 +967,32 @@ def find_global_stitch_paths(
             key=lambda node: profiles[node].head.start_time_ms,
         )
         paths.extend([[str(node)] for node in singletons])
-    return paths
+    if not return_diagnostics:
+        return paths
+    reason_counts: dict[str, int] = {}
+    for row in candidate_audit:
+        reason = str(row.get("reject_reason", "unknown"))
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    ordered_pairs_total = len(valid_keys) * max(len(valid_keys) - 1, 0)
+    time_index_excluded = max(ordered_pairs_total - len(candidate_audit), 0)
+    if time_index_excluded:
+        reason_counts["time_index_excluded"] = time_index_excluded
+    edge_reason_counts: dict[str, int] = {}
+    for row in scored_edges:
+        reason = str(row.get("reject_reason", "unknown"))
+        edge_reason_counts[reason] = edge_reason_counts.get(reason, 0) + 1
+    return paths, {
+        "candidate_rows": candidate_audit,
+        "edge_rows": scored_edges,
+        "candidate_reason_counts": reason_counts,
+        "edge_reason_counts": edge_reason_counts,
+        "summary": {
+            "valid_trajectories": len(valid_keys),
+            "ordered_pairs_total": ordered_pairs_total,
+            "time_index_excluded": time_index_excluded,
+            "spatiotemporal_examined": len(candidate_audit),
+            "physical_candidates": sum(bool(row.get("accepted")) for row in candidate_audit),
+            "similarity_scored": len(scored_edges),
+            "graph_edges": graph.number_of_edges(),
+        },
+    }

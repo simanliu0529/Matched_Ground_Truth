@@ -1,0 +1,38 @@
+{
+  "plate_number": "鄂AFQ6518",
+  "direction": 2,
+  "timezone": "Asia/Shanghai",
+  "source": "human_visual",
+  "ordered_track_ids": [
+    "730648177826402304",
+    "730649430316744704"
+  ],
+  "checkpoint_capture_offset_m": 22.0,
+  "captures": [
+    {
+      "capture_time": "2026-07-10 12:56:48.649",
+      "gantry_key": "KKJK-27",
+      "lane": 4,
+      "track_id": "730648177826402304"
+    },
+    {
+      "capture_time": "2026-07-10 13:00:27.271",
+      "gantry_key": "KKJK-24",
+      "lane": 2,
+      "track_id": "730648177826402304"
+    },
+    {
+      "capture_time": "2026-07-10 13:00:59.476",
+      "gantry_key": "KKJK-23",
+      "lane": 2,
+      "track_id": null,
+      "status": "no_raster_match"
+    },
+    {
+      "capture_time": "2026-07-10 13:02:40.337",
+      "gantry_key": "KKJK-21",
+      "lane": 2,
+      "track_id": "730649430316744704"
+    }
+  ]
+}
